@@ -1,0 +1,1552 @@
+# ================= CORE FLASK STACK =================
+Flask==3.0.2
+Werkzeug==3.0.1
+
+# ================= DATABASE =================
+Flask-SQLAlchemy==3.1.1
+
+# ================= AUTH SYSTEM =================
+Flask-Login==0.6.3
+
+# ================= FORMS + SECURITY =================
+Flask-WTF==1.2.1
+WTForms==3.1.2
+email-validator==2.1.0.post1
+
+# ================= OPTIONAL (HIGHLY RECOMMENDED) =================
+python-dotenv==1.0.1
+gunicorn==21.2.0
+# ==========================================
+# M I B STORE - COMPLETE FLASK BACKEND
+# ==========================================
+
+import os
+import urllib.parse
+from datetime import datetime
+
+from flask import Flask, render_template, redirect, url_for, flash, request, session, jsonify
+from flask_sqlalchemy import SQLAlchemy
+from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
+from flask_wtf import FlaskForm
+from flask_wtf.file import FileField, FileAllowed
+from wtforms import StringField, PasswordField, BooleanField, SubmitField, TextAreaField, DecimalField, IntegerField, SelectField
+from wtforms.validators import DataRequired, Email, Length, EqualTo, ValidationError, NumberRange
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+
+
+# ==========================================
+# CONFIG
+# ==========================================
+class Config:
+    SECRET_KEY = "MIB_STORE_SUPER_SECRET_KEY_2026"
+    SQLALCHEMY_DATABASE_URI = "sqlite:///database.db"
+    SQLALCHEMY_TRACK_MODIFICATIONS = False
+    UPLOAD_FOLDER = "static/uploads"
+    ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "webp"}
+    WHATSAPP_NUMBER = "94772266293"
+
+
+# ==========================================
+# APP INIT
+# ==========================================
+app = Flask(__name__)
+app.config.from_object(Config)
+
+db = SQLAlchemy(app)
+login_manager = LoginManager(app)
+login_manager.login_view = "login"
+
+os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
+
+
+# ==========================================
+# MODELS
+# ==========================================
+class User(db.Model, UserMixin):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
+    is_admin = db.Column(db.Boolean, default=False)
+
+
+class Category(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100), unique=True)
+
+
+class Product(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(150))
+    price = db.Column(db.Float)
+    stock = db.Column(db.Integer)
+    image = db.Column(db.String(200))
+    location = db.Column(db.String(100))
+    category_id = db.Column(db.Integer, db.ForeignKey("category.id"))
+
+
+class Order(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    customer_name = db.Column(db.String(100))
+    phone = db.Column(db.String(20))
+    address = db.Column(db.Text)
+    total = db.Column(db.Float)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class OrderItem(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    order_id = db.Column(db.Integer, db.ForeignKey("order.id"))
+    product_id = db.Column(db.Integer)
+    qty = db.Column(db.Integer)
+    price = db.Column(db.Float)
+
+
+@login_manager.user_loader
+def load_user(user_id):
+    return User.query.get(int(user_id))
+
+
+# ==========================================
+# CART HELPERS
+# ==========================================
+def get_cart():
+    return session.get("cart", {})
+
+
+def save_cart(cart):
+    session["cart"] = cart
+    session.modified = True
+
+
+# ==========================================
+# ROUTES - HOME
+# ==========================================
+@app.route("/")
+def index():
+    products = Product.query.limit(6).all()
+    return render_template("index.html", products=products)
+
+
+@app.route("/products")
+def products():
+    all_products = Product.query.all()
+    return render_template("products.html", products=all_products)
+
+
+# ==========================================
+# CART SYSTEM
+# ==========================================
+@app.route("/cart/add/<int:id>")
+def add_to_cart(id):
+    cart = get_cart()
+    cart[str(id)] = cart.get(str(id), 0) + 1
+    save_cart(cart)
+    return redirect(url_for("products"))
+
+
+@app.route("/cart")
+def cart():
+    cart = get_cart()
+    items = []
+    total = 0
+
+    for pid, qty in cart.items():
+        product = Product.query.get(int(pid))
+        if product:
+            subtotal = product.price * qty
+            total += subtotal
+            items.append({"product": product, "qty": qty, "subtotal": subtotal})
+
+    return render_template("cart.html", items=items, total=total)
+
+
+@app.route("/cart/remove/<int:id>")
+def remove_from_cart(id):
+    cart = get_cart()
+    cart.pop(str(id), None)
+    save_cart(cart)
+    return redirect(url_for("cart"))
+
+
+# ==========================================
+# CHECKOUT + WHATSAPP
+# ==========================================
+@app.route("/checkout", methods=["GET", "POST"])
+def checkout():
+    cart = get_cart()
+
+    if request.method == "POST":
+        name = request.form["name"]
+        phone = request.form["phone"]
+        address = request.form["address"]
+
+        total = 0
+        items_text = ""
+
+        order = Order(customer_name=name, phone=phone, address=address, total=0)
+        db.session.add(order)
+        db.session.commit()
+
+        for pid, qty in cart.items():
+            product = Product.query.get(int(pid))
+            if product:
+                subtotal = product.price * qty
+                total += subtotal
+
+                item = OrderItem(
+                    order_id=order.id,
+                    product_id=product.id,
+                    qty=qty,
+                    price=product.price
+                )
+                db.session.add(item)
+
+                items_text += f"{product.name} x {qty}\n"
+
+        order.total = total
+        db.session.commit()
+
+        session.pop("cart", None)
+
+        msg = f"""
+Hello M I B STORE,
+
+I would like to order:
+
+{items_text}
+
+Total: Rs {total}
+
+Name: {name}
+Phone: {phone}
+Address: {address}
+"""
+
+        wa_url = f"https://wa.me/{Config.WHATSAPP_NUMBER}?text={urllib.parse.quote(msg)}"
+
+        return redirect(wa_url)
+
+    return render_template("checkout.html")
+
+
+# ==========================================
+# AUTH (SIMPLE VERSION)
+# ==========================================
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        user = User(
+            username=request.form["username"],
+            email=request.form["email"],
+            password_hash=generate_password_hash(request.form["password"])
+        )
+        db.session.add(user)
+        db.session.commit()
+        return redirect(url_for("login"))
+
+    return render_template("register.html")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        user = User.query.filter_by(email=request.form["email"]).first()
+        if user and check_password_hash(user.password_hash, request.form["password"]):
+            login_user(user)
+            return redirect(url_for("index"))
+
+    return render_template("login.html")
+
+
+@app.route("/logout")
+def logout():
+    logout_user()
+    return redirect(url_for("index"))
+
+
+# ==========================================
+# ADMIN (SIMPLE)
+# ==========================================
+@app.route("/admin")
+@login_required
+def admin():
+    if not current_user.is_admin:
+        return "No access"
+    products = Product.query.all()
+    orders = Order.query.all()
+    return render_template("admin/dashboard.html", products=products, orders=orders)
+
+
+# ==========================================
+# INIT DB
+# ==========================================
+with app.app_context():
+    db.create_all()
+
+    if not Category.query.first():
+        db.session.add(Category(name="Electronics"))
+        db.session.commit()
+
+
+# ==========================================
+if __name__ == "__main__":
+    app.run(debug=True)
+    /* ==========================================================================  
+   LUXURY E-COMMERCE UI + GOLD PARTICLE ENVIRONMENT  
+   ========================================================================== */
+
+:root {
+    --bg-dark-base: #0A0A0A;
+    --bg-dark-surface: #0F172A;
+    --accent-gold: #D4AF37;
+    --accent-gold-hover: #F3E5AB;
+    --text-white: #FFFFFF;
+    --text-muted: #94A3B8;
+
+    --glass-bg: rgba(15, 23, 42, 0.65);
+    --glass-border: rgba(212, 175, 55, 0.18);
+    --glass-blur: blur(14px);
+
+    --transition-smooth: all 0.45s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* ================= GLOBAL ================= */
+body {
+    margin: 0;
+    background: var(--bg-dark-base);
+    color: var(--text-white);
+    font-family: 'Inter', sans-serif;
+    overflow-x: hidden;
+}
+
+/* ================= GOLD PARTICLE BACKGROUND ================= */
+#particles-js {
+    position: fixed;
+    width: 100%;
+    height: 100%;
+    z-index: 0;
+    top: 0;
+    left: 0;
+}
+
+/* Overlay for depth */
+body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background: radial-gradient(circle at top, rgba(212,175,55,0.08), transparent 60%);
+    z-index: 1;
+    pointer-events: none;
+}
+
+/* ================= GLASS SYSTEM ================= */
+.glass-card {
+    background: var(--glass-bg);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-border);
+    border-radius: 14px;
+    transition: var(--transition-smooth);
+    position: relative;
+    z-index: 2;
+    overflow: hidden;
+}
+
+.glass-card:hover {
+    transform: translateY(-8px) scale(1.01);
+    border-color: var(--accent-gold);
+    box-shadow: 0 15px 40px rgba(212, 175, 55, 0.15);
+}
+
+/* animated glow border */
+.glass-card::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 14px;
+    padding: 1px;
+    background: linear-gradient(120deg, transparent, var(--accent-gold), transparent);
+    opacity: 0;
+    transition: var(--transition-smooth);
+}
+
+.glass-card:hover::after {
+    opacity: 1;
+}
+
+/* ================= NAVBAR ================= */
+.navbar-custom {
+    background: rgba(10,10,10,0.75) !important;
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--glass-border);
+    z-index: 1050;
+}
+
+.navbar-brand-gold {
+    color: var(--accent-gold) !important;
+    font-weight: 800;
+    letter-spacing: 2px;
+    text-shadow: 0 0 20px rgba(212,175,55,0.4);
+}
+
+/* ================= NAV LINKS ANIMATION ================= */
+.nav-link-custom {
+    position: relative;
+    color: var(--text-white) !important;
+    margin: 0 12px;
+}
+
+.nav-link-custom::after {
+    content: "";
+    position: absolute;
+    bottom: -5px;
+    left: 0;
+    width: 0%;
+    height: 2px;
+    background: var(--accent-gold);
+    transition: var(--transition-smooth);
+}
+
+.nav-link-custom:hover::after {
+    width: 100%;
+}
+
+/* ================= BUTTONS ================= */
+.btn-gold {
+    background: transparent;
+    border: 1px solid var(--accent-gold);
+    color: var(--accent-gold);
+    padding: 10px 18px;
+    border-radius: 8px;
+    font-weight: 600;
+    transition: var(--transition-smooth);
+    position: relative;
+    overflow: hidden;
+}
+
+.btn-gold:hover {
+    background: var(--accent-gold);
+    color: #000;
+    box-shadow: 0 0 25px rgba(212,175,55,0.4);
+    transform: translateY(-2px);
+}
+
+/* shine effect */
+.btn-gold::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: -100%;
+    width: 100%;
+    height: 100%;
+    background: linear-gradient(120deg, transparent, rgba(255,255,255,0.4), transparent);
+    transition: 0.6s;
+}
+
+.btn-gold:hover::before {
+    left: 100%;
+}
+
+/* ================= HERO SECTION ================= */
+.hero-section {
+    padding: 170px 0 120px;
+    position: relative;
+    z-index: 2;
+}
+
+/* floating animation text */
+.hero-title {
+    animation: floatText 4s ease-in-out infinite;
+}
+
+@keyframes floatText {
+    0%,100% { transform: translateY(0); }
+    50% { transform: translateY(-10px); }
+}
+
+/* ================= PRODUCT GRID ================= */
+.product-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 25px;
+    position: relative;
+    z-index: 2;
+}
+
+.product-card {
+    background: var(--glass-bg);
+    border: 1px solid var(--glass-border);
+    border-radius: 14px;
+    overflow: hidden;
+    transition: var(--transition-smooth);
+}
+
+.product-card:hover {
+    transform: translateY(-10px);
+    box-shadow: 0 20px 50px rgba(212,175,55,0.12);
+}
+
+.product-img {
+    width: 100%;
+    height: 260px;
+    object-fit: cover;
+    transition: 0.6s;
+}
+
+.product-card:hover .product-img {
+    transform: scale(1.08);
+}
+
+/* ================= CART PANEL ================= */
+.cart-panel {
+    position: fixed;
+    right: -400px;
+    top: 0;
+    width: 360px;
+    height: 100vh;
+    background: rgba(15,23,42,0.95);
+    backdrop-filter: blur(15px);
+    border-left: 1px solid var(--glass-border);
+    transition: var(--transition-smooth);
+    z-index: 2000;
+    padding: 20px;
+}
+
+.cart-panel.active {
+    right: 0;
+}
+
+/* cart items */
+.cart-item {
+    display: flex;
+    justify-content: space-between;
+    padding: 12px;
+    border-bottom: 1px solid rgba(255,255,255,0.05);
+}
+
+/* ================= CHECKOUT ================= */
+.checkout-box {
+    background: var(--glass-bg);
+    border: 1px solid var(--glass-border);
+    padding: 25px;
+    border-radius: 12px;
+}
+
+/* ================= FORMS ================= */
+.form-control-dark {
+    background: rgba(15,23,42,0.85) !important;
+    border: 1px solid var(--glass-border) !important;
+    color: white !important;
+    transition: var(--transition-smooth);
+}
+
+.form-control-dark:focus {
+    border-color: var(--accent-gold) !important;
+    box-shadow: 0 0 15px rgba(212,175,55,0.25) !important;
+}
+
+/* ================= RESPONSIVE ================= */
+@media (max-width: 768px) {
+    .product-grid {
+        grid-template-columns: repeat(2, 1fr);
+    }
+
+    .cart-panel {
+        width: 100%;
+    }
+}
+<div id="particles-js"></div>
+<script src="https://cdn.jsdelivr.net/particles.js/2.0.0/particles.min.js"></script>
+
+<script>
+particlesJS("particles-js", {
+  particles: {
+    number: { value: 80 },
+    color: { value: "#D4AF37" },
+    shape: { type: "circle" },
+    opacity: { value: 0.5 },
+    size: { value: 2 },
+    move: {
+      enable: true,
+      speed: 1.2
+    }
+  },
+  interactivity: {
+    events: {
+      onhover: { enable: true, mode: "repulse" }
+    }
+  }
+});
+</script>
+/* ==========================================================================
+   LUXURY E-COMMERCE UI INTERACTION ENGINE
+   Back-to-top + Product Modal Binding System (PRODUCTION READY)
+   ========================================================================== */
+
+document.addEventListener("DOMContentLoaded", function () {
+
+    /* ================= BACK TO TOP SYSTEM ================= */
+    const backToTopBtn = document.getElementById("backToTop");
+
+    if (backToTopBtn) {
+
+        const toggleBackToTop = () => {
+            if (window.scrollY > 300) {
+                backToTopBtn.classList.add("show");
+            } else {
+                backToTopBtn.classList.remove("show");
+            }
+        };
+
+        window.addEventListener("scroll", toggleBackToTop);
+
+        backToTopBtn.addEventListener("click", function () {
+            window.scrollTo({
+                top: 0,
+                behavior: "smooth"
+            });
+        });
+    }
+
+    /* ================= PRODUCT MODAL ENGINE ================= */
+    const productModal = document.getElementById("productViewModal");
+
+    if (productModal) {
+
+        productModal.addEventListener("show.bs.modal", function (event) {
+
+            const button = event.relatedTarget;
+
+            if (!button) return;
+
+            /* ================= SAFE DATA EXTRACTION ================= */
+            const getData = (key) => button.getAttribute(key) || "";
+
+            const product = {
+                name: getData("data-bs-name"),
+                desc: getData("data-bs-desc"),
+                price: getData("data-bs-price"),
+                img: getData("data-bs-img"),
+                location: getData("data-bs-location"),
+                action: getData("data-bs-action")
+            };
+
+            /* ================= DOM TARGETS ================= */
+            const $ = (id) => productModal.querySelector(id);
+
+            const titleEl = $("#modalProductTitle");
+            const descEl = $("#modalProductDesc");
+            const priceEl = $("#modalProductPrice");
+            const locationEl = $("#modalProductLocation");
+            const imgEl = $("#modalProductImg");
+            const formEl = $("#modalCartForm");
+
+            /* ================= UI UPDATE ENGINE ================= */
+            if (titleEl) titleEl.textContent = product.name;
+            if (descEl) titleEl.textContent = product.desc;
+            if (priceEl) priceEl.textContent = product.price;
+            if (locationEl) locationEl.textContent = product.location;
+
+            if (imgEl) {
+                imgEl.src = product.img;
+                imgEl.alt = product.name;
+            }
+
+            if (formEl) {
+                formEl.setAttribute("action", product.action || "#");
+            }
+        });
+
+        /* ================= OPTIONAL: MODAL RESET ON CLOSE ================= */
+        productModal.addEventListener("hidden.bs.modal", function () {
+
+            const reset = (id) => {
+                const el = productModal.querySelector(id);
+                if (el) el.textContent = "";
+            };
+
+            reset("#modalProductTitle");
+            reset("#modalProductDesc");
+            reset("#modalProductPrice");
+            reset("#modalProductLocation");
+
+            const img = productModal.querySelector("#modalProductImg");
+            if (img) {
+                img.src = "";
+                img.alt = "";
+            }
+        });
+    }
+
+});
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}{% endblock %} - M I B STORE</title>
+
+    <meta name="description" content="M I B STORE - Premium luxury ecommerce system">
+
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+
+<body>
+
+<!-- NAVBAR -->
+<nav class="navbar navbar-expand-lg navbar-dark navbar-custom sticky-top">
+    <div class="container">
+
+        <a class="navbar-brand navbar-brand-gold" href="{{ url_for('index') }}">
+            <i class="fa-solid fa-shield-halved me-1"></i> M I B STORE
+        </a>
+
+        <button class="navbar-toggler" data-bs-toggle="collapse" data-bs-target="#nav">
+            <span class="navbar-toggler-icon"></span>
+        </button>
+
+        <div class="collapse navbar-collapse" id="nav">
+            <ul class="navbar-nav ms-auto align-items-center">
+
+                <li class="nav-item"><a class="nav-link nav-link-custom" href="{{ url_for('index') }}">Home</a></li>
+                <li class="nav-item"><a class="nav-link nav-link-custom" href="{{ url_for('products') }}">Products</a></li>
+                <li class="nav-item"><a class="nav-link nav-link-custom" href="{{ url_for('about') }}">About</a></li>
+                <li class="nav-item"><a class="nav-link nav-link-custom" href="{{ url_for('contact') }}">Contact</a></li>
+
+                <li class="nav-item position-relative me-2">
+                    <a class="nav-link nav-link-custom" href="{{ url_for('cart') }}">
+                        <i class="fa-solid fa-bag-shopping"></i>
+                        <span class="badge bg-danger position-absolute top-0 start-100">
+                            {{ cart_meta.item_count }}
+                        </span>
+                    </a>
+                </li>
+
+                {% if current_user.is_authenticated %}
+                    {% if current_user.is_admin %}
+                        <li class="nav-item">
+                            <a class="btn btn-sm btn-gold me-2" href="{{ url_for('admin_dashboard') }}">
+                                Admin
+                            </a>
+                        </li>
+                    {% endif %}
+                    <li class="nav-item">
+                        <a class="nav-link text-warning" href="{{ url_for('logout') }}">
+                            Logout
+                        </a>
+                    </li>
+                {% else %}
+                    <li class="nav-item">
+                        <a class="btn btn-sm btn-gold" href="{{ url_for('login') }}">
+                            Login
+                        </a>
+                    </li>
+                {% endif %}
+
+            </ul>
+        </div>
+    </div>
+</nav>
+
+<!-- FLASH -->
+<div class="container mt-3">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% for category, message in messages %}
+            <div class="alert alert-{{ category }} bg-dark text-white">
+                {{ message }}
+            </div>
+        {% endfor %}
+    {% endwith %}
+</div>
+
+<!-- MAIN -->
+<main class="min-vh-100">
+    {% block content %}{% endblock %}
+</main>
+
+<!-- FOOTER -->
+<footer class="bg-dark text-muted py-5 border-top">
+    <div class="container">
+        <div class="row g-4">
+
+            <div class="col-md-4">
+                <h5 class="text-gold">M I B STORE</h5>
+                <p>Premium ecommerce system with WhatsApp delivery integration.</p>
+            </div>
+
+            <div class="col-md-4">
+                <h5 class="text-white">Support</h5>
+                <p>WhatsApp: +94 772266293</p>
+            </div>
+
+            <div class="col-md-4">
+                <h5 class="text-white">Info</h5>
+                <p>Secure order processing system</p>
+            </div>
+
+        </div>
+
+        <hr class="border-secondary">
+
+        <div class="text-center small">
+            © 2026 M I B STORE
+        </div>
+    </div>
+</footer>
+
+<button id="backToTop" class="btn btn-gold back-to-top">↑</button>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+<script src="{{ url_for('static', filename='js/main.js') }}"></script>
+
+</body>
+</html>
+{% extends 'base.html' %}
+{% block title %}Products{% endblock %}
+
+{% block content %}
+<div class="container py-5">
+
+<h1 class="text-white mb-4">Products</h1>
+
+<div class="row g-4">
+
+{% for prod in products %}
+<div class="col-md-4">
+    <div class="glass-card p-3">
+
+        <img src="{{ url_for('static', filename='uploads/' + prod.image) }}" class="img-fluid rounded mb-3">
+
+        <h5 class="text-white">{{ prod.name }}</h5>
+
+        <p class="text-muted small">{{ prod.description }}</p>
+
+        <div class="d-flex justify-content-between">
+            <span class="text-gold">Rs. {{ prod.price }}</span>
+            <span class="text-muted">{{ prod.stock }} left</span>
+        </div>
+
+        <button class="btn btn-gold w-100 mt-3"
+            data-bs-toggle="modal"
+            data-bs-target="#productModal"
+            data-name="{{ prod.name }}"
+            data-desc="{{ prod.description }}"
+            data-price="{{ prod.price }}"
+            data-img="{{ url_for('static', filename='uploads/' + prod.image) }}">
+            View
+        </button>
+
+    </div>
+</div>
+{% endfor %}
+
+</div>
+</div>
+{% endblock %}
+{% extends 'base.html' %}
+{% block title %}Admin Panel{% endblock %}
+
+{% block content %}
+<div class="container py-5">
+
+<h1 class="text-white mb-4">Admin Dashboard</h1>
+
+<div class="glass-card p-4">
+
+<table class="table table-dark">
+<thead>
+<tr>
+    <th>ID</th>
+    <th>Name</th>
+    <th>Status</th>
+    <th>Action</th>
+</tr>
+</thead>
+
+<tbody>
+{% for ord in orders %}
+<tr>
+    <td>#{{ ord.id }}</td>
+    <td>{{ ord.customer_name }}</td>
+    <td>{{ ord.order_status }}</td>
+    <td>
+        <form method="POST">
+            <select name="status" class="form-select form-select-dark">
+                <option>Pending</option>
+                <option>Shipped</option>
+                <option>Completed</option>
+            </select>
+            <button class="btn btn-gold btn-sm mt-1">Update</button>
+        </form>
+    </td>
+</tr>
+{% endfor %}
+</tbody>
+
+</table>
+
+</div>
+</div>
+{% endblock %}
+{% extends 'base.html' %}
+{% block title %}Checkout{% endblock %}
+
+{% block content %}
+<div class="container py-5">
+
+<div class="row g-4">
+
+<div class="col-md-7 glass-card p-4">
+<h3 class="text-white">Checkout</h3>
+
+<form method="POST">
+    {{ form.hidden_tag() }}
+
+    {{ form.customer_name(class="form-control form-control-dark mb-3") }}
+    {{ form.phone(class="form-control form-control-dark mb-3") }}
+    {{ form.address(class="form-control form-control-dark mb-3") }}
+
+    <button class="btn btn-gold w-100">Place Order</button>
+</form>
+
+</div>
+
+<div class="col-md-5 glass-card p-4">
+<h4 class="text-white">Summary</h4>
+<p class="text-gold">Total: Rs. {{ cart_meta.total }}</p>
+</div>
+
+</div>
+
+</div>
+{% endblock %}
+# ==========================================
+# M I B STORE - CLEAN FLASK APP (FIXED)
+# ==========================================
+
+import os
+import urllib.parse
+from datetime import datetime
+
+from flask import (
+    Flask, render_template_string, redirect, url_for,
+    request, session
+)
+from flask_sqlalchemy import SQLAlchemy
+from flask_login import (
+    LoginManager, UserMixin,
+    login_user, logout_user,
+    login_required, current_user
+)
+from werkzeug.security import generate_password_hash, check_password_hash
+
+
+# ==========================================
+# CONFIG
+# ==========================================
+class Config:
+    SECRET_KEY = "MIB_STORE_SUPER_SECRET_KEY"
+    SQLALCHEMY_DATABASE_URI = "sqlite:///database.db"
+    SQLALCHEMY_TRACK_MODIFICATIONS = False
+    WHATSAPP_NUMBER = "94772266293"
+
+
+app = Flask(__name__)
+app.config.from_object(Config)
+
+db = SQLAlchemy(app)
+
+login_manager = LoginManager(app)
+login_manager.login_view = "login"
+
+
+# ==========================================
+# MODELS
+# ==========================================
+class User(db.Model, UserMixin):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True)
+    email = db.Column(db.String(120), unique=True)
+    password_hash = db.Column(db.String(255))
+    is_admin = db.Column(db.Boolean, default=False)
+
+
+class Category(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100), unique=True)
+
+
+class Product(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(150))
+    description = db.Column(db.Text)
+    price = db.Column(db.Float)
+    stock = db.Column(db.Integer)
+    image = db.Column(db.String(200))
+
+
+class Order(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    customer_name = db.Column(db.String(100))
+    phone = db.Column(db.String(20))
+    address = db.Column(db.Text)
+    total = db.Column(db.Float)
+    status = db.Column(db.String(50), default="Pending")
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class OrderItem(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    order_id = db.Column(db.Integer)
+    product_id = db.Column(db.Integer)
+    qty = db.Column(db.Integer)
+    price = db.Column(db.Float)
+
+
+@login_manager.user_loader
+def load_user(user_id):
+    return User.query.get(int(user_id))
+
+
+# ==========================================
+# CART HELPERS
+# ==========================================
+def get_cart():
+    return session.get("cart", {})
+
+
+def save_cart(cart):
+    session["cart"] = cart
+    session.modified = True
+
+
+@app.context_processor
+def cart_meta():
+    cart = get_cart()
+    count = sum(cart.values())
+    total = 0
+
+    for pid, qty in cart.items():
+        p = Product.query.get(int(pid))
+        if p:
+            total += p.price * qty
+
+    return {"cart_meta": {"item_count": count, "total": total}}
+
+
+# ==========================================
+# ROUTES
+# ==========================================
+@app.route("/")
+def index():
+    products = Product.query.limit(6).all()
+    return render_template_string(INDEX_HTML, products=products)
+
+
+@app.route("/products")
+def products():
+    return render_template_string(PRODUCTS_HTML, products=Product.query.all())
+
+
+# ---------- CART ----------
+@app.route("/cart/add/<int:id>")
+def add_to_cart(id):
+    cart = get_cart()
+    cart[str(id)] = cart.get(str(id), 0) + 1
+    save_cart(cart)
+    return redirect(url_for("products"))
+
+
+@app.route("/cart")
+def cart():
+    cart = get_cart()
+    items = []
+    total = 0
+
+    for pid, qty in cart.items():
+        p = Product.query.get(int(pid))
+        if p:
+            sub = p.price * qty
+            total += sub
+            items.append({"p": p, "qty": qty, "sub": sub})
+
+    return render_template_string(CART_HTML, items=items, total=total)
+
+
+# ---------- CHECKOUT ----------
+@app.route("/checkout", methods=["GET", "POST"])
+def checkout():
+    cart = get_cart()
+
+    if request.method == "POST":
+        name = request.form["name"]
+        phone = request.form["phone"]
+        address = request.form["address"]
+
+        order = Order(customer_name=name, phone=phone, address=address, total=0)
+        db.session.add(order)
+        db.session.commit()
+
+        total = 0
+        text = ""
+
+        for pid, qty in cart.items():
+            p = Product.query.get(int(pid))
+            if p:
+                total += p.price * qty
+                db.session.add(OrderItem(
+                    order_id=order.id,
+                    product_id=p.id,
+                    qty=qty,
+                    price=p.price
+                ))
+                text += f"{p.name} x {qty}\n"
+
+        order.total = total
+        db.session.commit()
+
+        session.pop("cart", None)
+
+        msg = f"""
+Order from M I B STORE
+
+{text}
+Total: Rs {total}
+
+Name: {name}
+Phone: {phone}
+Address: {address}
+"""
+
+        wa = f"https://wa.me/{Config.WHATSAPP_NUMBER}?text={urllib.parse.quote(msg)}"
+        return redirect(wa)
+
+    return render_template_string(CHECKOUT_HTML)
+
+
+# ---------- AUTH ----------
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        user = User.query.filter_by(email=request.form["email"]).first()
+        if user and check_password_hash(user.password_hash, request.form["password"]):
+            login_user(user)
+            return redirect("/")
+    return render_template_string(LOGIN_HTML)
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        db.session.add(User(
+            username=request.form["username"],
+            email=request.form["email"],
+            password_hash=generate_password_hash(request.form["password"])
+        ))
+        db.session.commit()
+        return redirect("/login")
+    return render_template_string(REGISTER_HTML)
+
+
+@app.route("/logout")
+def logout():
+    logout_user()
+    return redirect("/")
+
+
+# ---------- ADMIN ----------
+@app.route("/admin")
+@login_required
+def admin():
+    if not current_user.is_admin:
+        return "No access"
+
+    return render_template_string(
+        ADMIN_HTML,
+        products=Product.query.all(),
+        orders=Order.query.all()
+    )
+
+
+# ==========================================
+# INIT DB
+# ==========================================
+with app.app_context():
+    db.create_all()
+
+    if not Category.query.first():
+        db.session.add(Category(name="General"))
+        db.session.commit()
+
+
+# ==========================================
+# HTML TEMPLATES (SIMPLE CLEAN UI)
+# ==========================================
+
+BASE = """
+<!DOCTYPE html>
+<html>
+<head>
+<title>M I B STORE</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+<style>
+body{background:#0a0a0a;color:white}
+.card{background:#111;border:1px solid #333}
+.btn-gold{background:#d4af37;color:black}
+</style>
+</head>
+<body class="p-4">
+
+<nav class="mb-4">
+<a href="/" class="text-warning me-3">Home</a>
+<a href="/products" class="text-warning me-3">Products</a>
+<a href="/cart" class="text-warning">Cart ({{ cart_meta.item_count }})</a>
+</nav>
+
+{% block content %}{% endblock %}
+</body>
+</html>
+"""
+
+
+INDEX_HTML = BASE + """
+{% block content %}
+<h1>Home</h1>
+<div class="row">
+{% for p in products %}
+<div class="col-md-4">
+<div class="card p-3">
+<h5>{{p.name}}</h5>
+<p>{{p.price}}</p>
+<a href="/cart/add/{{p.id}}" class="btn btn-gold">Add</a>
+</div>
+</div>
+{% endfor %}
+</div>
+{% endblock %}
+"""
+
+
+PRODUCTS_HTML = INDEX_HTML
+
+
+CART_HTML = BASE + """
+{% block content %}
+<h2>Cart</h2>
+{% for i in items %}
+<p>{{i.p.name}} x {{i.qty}} = {{i.sub}}</p>
+{% endfor %}
+<h4>Total: {{total}}</h4>
+<a href="/checkout" class="btn btn-gold">Checkout</a>
+{% endblock %}
+"""
+
+
+CHECKOUT_HTML = BASE + """
+{% block content %}
+<h2>Checkout</h2>
+<form method="POST">
+<input name="name" class="form-control mb-2" placeholder="Name">
+<input name="phone" class="form-control mb-2" placeholder="Phone">
+<textarea name="address" class="form-control mb-2" placeholder="Address"></textarea>
+<button class="btn btn-gold w-100">Place Order</button>
+</form>
+{% endblock %}
+"""
+
+
+LOGIN_HTML = CHECKOUT_HTML
+REGISTER_HTML = CHECKOUT_HTML
+
+
+ADMIN_HTML = BASE + """
+{% block content %}
+<h2>Admin</h2>
+
+<h4>Orders</h4>
+{% for o in orders %}
+<p>#{{o.id}} - {{o.customer_name}} - {{o.total}} - {{o.status}}</p>
+{% endfor %}
+
+{% endblock %}
+"""
+
+
+# ==========================================
+if __name__ == "__main__":
+    app.run(debug=True)
+    import os
+import urllib.parse
+from datetime import datetime
+
+from flask import Flask, render_template_string, request, redirect, session, url_for
+from flask_sqlalchemy import SQLAlchemy
+
+app = Flask(__name__)
+app.secret_key = "ib_matara_secret"
+
+app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///store.db"
+db = SQLAlchemy(app)
+
+
+# ==========================================
+# CONFIG
+# ==========================================
+WHATSAPP_NUMBER = "94772266293"
+ADMIN_PASSWORD = "I B Matara"
+
+
+# ==========================================
+# MODELS
+# ==========================================
+class Category(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100))
+
+
+class Product(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(120))
+    price = db.Column(db.Float)
+    stock = db.Column(db.Integer)
+    image = db.Column(db.String(200))
+    category_id = db.Column(db.Integer)
+
+
+# ==========================================
+# INIT DB
+# ==========================================
+with app.app_context():
+    db.create_all()
+
+
+# ==========================================
+# ADMIN CHECK
+# ==========================================
+def is_admin():
+    return session.get("admin") == True
+
+
+# ==========================================
+# HOME
+# ==========================================
+@app.route("/")
+def home():
+    products = Product.query.all()
+    categories = Category.query.all()
+    return render_template_string(HOME_HTML, products=products, categories=categories, admin=is_admin())
+
+
+# ==========================================
+# LOGIN (ADMIN ONLY)
+# ==========================================
+@app.route("/admin-login", methods=["GET", "POST"])
+def admin_login():
+    if request.method == "POST":
+        if request.form["password"] == ADMIN_PASSWORD:
+            session["admin"] = True
+            return redirect("/")
+    return render_template_string(LOGIN_HTML)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect("/")
+
+
+# ==========================================
+# ADD PRODUCT (ADMIN)
+# ==========================================
+@app.route("/add-product", methods=["POST"])
+def add_product():
+    if not is_admin():
+        return "No access"
+
+    p = Product(
+        name=request.form["name"],
+        price=request.form["price"],
+        stock=request.form["stock"],
+        image=request.form["image"],
+        category_id=request.form["category"]
+    )
+    db.session.add(p)
+    db.session.commit()
+    return redirect("/")
+
+
+# ==========================================
+# EDIT PRODUCT (LONG PRESS STYLE SUPPORT)
+# ==========================================
+@app.route("/edit-product/<int:id>", methods=["POST"])
+def edit_product(id):
+    if not is_admin():
+        return "No access"
+
+    p = Product.query.get(id)
+    p.name = request.form["name"]
+    p.price = request.form["price"]
+    p.stock = request.form["stock"]
+    db.session.commit()
+
+    return redirect("/")
+
+
+# ==========================================
+# DELETE PRODUCT
+# ==========================================
+@app.route("/delete/<int:id>")
+def delete(id):
+    if not is_admin():
+        return "No access"
+
+    Product.query.filter_by(id=id).delete()
+    db.session.commit()
+    return redirect("/")
+
+
+# ==========================================
+# WHATSAPP ORDER
+# ==========================================
+@app.route("/buy/<int:id>")
+def buy(id):
+    p = Product.query.get(id)
+
+    msg = f"""
+Order From I B Matara
+
+Product: {p.name}
+Price: {p.price}
+
+Confirm Order
+"""
+
+    url = f"https://wa.me/{WHATSAPP_NUMBER}?text={urllib.parse.quote(msg)}"
+    return redirect(url)
+
+
+# ==========================================
+# UI
+# ==========================================
+HOME_HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+<title>I B Matara Store</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+
+<style>
+body{background:#0a0a0a;color:white}
+.card{background:#111;border:1px solid #333;margin-bottom:15px}
+.btn-gold{background:#d4af37;color:black}
+.edit-box{display:none}
+</style>
+</head>
+
+<body class="p-4">
+
+<div class="d-flex justify-content-between">
+<h2>I B Matara Store</h2>
+
+<div>
+{% if admin %}
+<a href="/logout" class="btn btn-danger btn-sm">Logout Admin</a>
+{% else %}
+<a href="/admin-login" class="btn btn-warning btn-sm">Admin</a>
+{% endif %}
+</div>
+</div>
+
+<hr>
+
+
+{% if admin %}
+<h4>Add Product</h4>
+<form method="POST" action="/add-product" class="mb-4">
+<input name="name" placeholder="Name" class="form-control mb-2">
+<input name="price" placeholder="Price" class="form-control mb-2">
+<input name="stock" placeholder="Stock" class="form-control mb-2">
+<input name="image" placeholder="Image URL" class="form-control mb-2">
+<input name="category" placeholder="Category ID" class="form-control mb-2">
+<button class="btn btn-gold">Add</button>
+</form>
+{% endif %}
+
+
+<div class="row">
+
+{% for p in products %}
+<div class="col-md-4">
+
+<div class="card p-3">
+
+<!-- DISPLAY -->
+<div ondblclick="showEdit({{p.id}})">
+<h5>{{p.name}}</h5>
+<p>Rs {{p.price}}</p>
+<p>Stock: {{p.stock}}</p>
+
+<a href="/buy/{{p.id}}" class="btn btn-success btn-sm">Buy on WhatsApp</a>
+
+{% if admin %}
+<a href="/delete/{{p.id}}" class="btn btn-danger btn-sm">Delete</a>
+{% endif %}
+</div>
+
+<!-- EDIT MODE -->
+{% if admin %}
+<form id="edit-{{p.id}}" class="edit-box" method="POST" action="/edit-product/{{p.id}}">
+<input name="name" value="{{p.name}}" class="form-control mb-1">
+<input name="price" value="{{p.price}}" class="form-control mb-1">
+<input name="stock" value="{{p.stock}}" class="form-control mb-1">
+<button class="btn btn-warning btn-sm">Save</button>
+</form>
+{% endif %}
+
+</div>
+</div>
+{% endfor %}
+
+</div>
+
+
+<script>
+function showEdit(id){
+    let box = document.getElementById("edit-"+id);
+    if(box){
+        box.style.display = box.style.display === "block" ? "none" : "block";
+    }
+}
+</script>
+
+</body>
+</html>
+"""
+
+
+LOGIN_HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+<title>Admin Login</title>
+</head>
+<body style="background:#000;color:white;padding:50px">
+
+<h2>Admin Login</h2>
+
+<form method="POST">
+<input name="password" placeholder="Enter Password" style="padding:10px">
+<button>Login</button>
+</form>
+
+</body>
+</html>
+"""
+
+
+# ==========================================
+if __name__ == "__main__":
+    app.run(debug=True)
